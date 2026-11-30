@@ -20,8 +20,9 @@ from botocore.exceptions import (
 from onionflash.store import get_meta, set_meta
 from onionflash.util import canonical_json
 from publish import (
-    ARCHIVE_KEYS, ARTICLE, MISSING_OBJECT_CODES, clean_https_url, file_md5, open_db, public_path_allowed,
-    reject_unknown_keys, require_env_name, require_public_files, s3_client, validate_s3_location, verify_private_object,
+    ARCHIVE_KEYS, ARTICLE, MISSING_OBJECT_CODES, clean_https_url, file_md5, guarded_private_upload,
+    open_db, public_path_allowed, reject_unknown_keys, require_env_name, require_public_files,
+    s3_client, s3_error_code, validate_s3_location, verify_private_object,
 )
 
 SHA = re.compile(r"[a-f0-9]{64}\Z")
@@ -117,7 +118,7 @@ class ArchiveStore:
             try:
                 return action()
             except (ClientError, *TRANSIENT_ERRORS) as exc:
-                if (isinstance(exc, ClientError) and str(exc.response.get("Error", {}).get("Code")) not in RETRYABLE_CODES) or attempt + 1 == self.publisher.net["attempts"]:
+                if (isinstance(exc, ClientError) and s3_error_code(exc) not in RETRYABLE_CODES) or attempt + 1 == self.publisher.net["attempts"]:
                     raise
             self.publisher.delay(attempt)
 
@@ -128,7 +129,7 @@ class ArchiveStore:
         try:
             return self._call("head_object", Key=key)
         except ClientError as exc:
-            if str(exc.response.get("Error", {}).get("Code")) in MISSING_OBJECT_CODES:
+            if s3_error_code(exc) in MISSING_OBJECT_CODES:
                 return None
             raise
 
@@ -274,32 +275,15 @@ class ArchiveStore:
             self.verify_object(key, sha256, size)
             verify_private_object(self.publisher, self.cfg["endpoint_url"], self.bucket, key, "Private archive object")
             return {"key": key, "sha256": sha256, "size": size}
-        attempted = False
-        def delete():
-            """Remove a newly uploaded private object without consulting the run time budget."""
-            nonlocal attempted
-            attempted = True
-            try:
-                self._retry(lambda: self.client.delete_object(Bucket=self.bucket, Key=key), budgeted=False)
-            except ClientError as exc:
-                if str(exc.response.get("Error", {}).get("Code")) not in MISSING_OBJECT_CODES:
-                    raise
-        try:
+        def _upload():
             self._put(path, key, sha256, size, public=False, mime="application/gzip")
             self.verify_object(key, sha256, size)
-            verify_private_object(
-                self.publisher, self.cfg["endpoint_url"], self.bucket, key, "Private archive object", delete=delete
-            )
-        except BaseException as failure:
-            if not attempted:
-                try:
-                    delete()
-                except Exception as cleanup:
-                    raise RuntimeError(
-                        f"Private archive upload failed and {key} could not be removed: "
-                        f"{self.publisher.clean_error(failure)}; {self.publisher.clean_error(cleanup)}"
-                    ) from failure
-            raise
+
+        guarded_private_upload(
+            self.publisher, self.cfg["endpoint_url"], self.bucket, key, "Private archive object",
+            _upload, lambda: self._retry(lambda: self.client.delete_object(Bucket=self.bucket, Key=key), budgeted=False),
+            error_prefix="Private archive upload failed",
+        )
         return {"key": key, "sha256": sha256, "size": size}
 
     def _public_immutable(self, path, key, sha256, mime="application/octet-stream"):
