@@ -110,8 +110,10 @@ def _cfg_path_setting(cfg: object, key: str, default: str) -> str:
 
 
 def _install_template(data: bytes, destination: Path, *, enforce_mode: bool = False) -> None:
+    created = False
     try:
         with _open_nofollow(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, create_parents=True) as fd:
+            created = True
             os.fchmod(fd, 0o600)
             with open(fd, "wb", closefd=False) as stream:
                 stream.write(data)
@@ -119,6 +121,10 @@ def _install_template(data: bytes, destination: Path, *, enforce_mode: bool = Fa
         with _open_nofollow(destination, os.O_RDONLY | NONBLOCK) as fd:
             if enforce_mode:
                 os.fchmod(fd, 0o600)
+    except BaseException:
+        if created:
+            destination.unlink(missing_ok=True)
+        raise
 
 
 def main(argv=None):
@@ -149,7 +155,7 @@ def main(argv=None):
             exported_config = Path(tree) / "config.example.toml"
             if not exported_config.is_file():
                 raise SystemExit("The application commit is missing config.example.toml")
-            if not venv.is_dir():
+            if not venv_python.is_file():
                 subprocess.run([sys.executable, "-m", "venv", str(venv)], check=True)
             subprocess.run([str(venv_python), "-m", "pip", "install", "--disable-pip-version-check", "-r", str(root / "requirements.txt"), tree], check=True)
             subprocess.run(["npm", "ci", "--no-audit", "--no-fund"], cwd=root, check=True)

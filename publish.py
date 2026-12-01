@@ -27,8 +27,8 @@ import tempfile
 import time
 import tomllib
 from urllib.error import HTTPError
-from urllib.parse import quote, urlsplit
-from urllib.request import Request, urlopen
+from urllib.parse import quote, urljoin, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from onionflash import config as app_config
 from onionflash.publication import public_files, public_path_allowed
@@ -190,18 +190,30 @@ def clean_error(publisher, error):
 def load_env(path):
     """KEY=value lines with shell-style quoting and no expansion; the existing environment wins."""
     path = Path(path)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        st = path.lstat()
+        fd = os.open(path, flags)
     except FileNotFoundError:
         return
-    if not stat.S_ISREG(st.st_mode) or st.st_mode & 0o077:
-        raise ValueError("Credential file must be a regular file with mode 600")
-    for line in path.read_text().splitlines():
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENXIO):
+            raise ValueError("Credential file must be a regular file with mode 600") from None
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_mode & 0o077:
+            raise ValueError("Credential file must be a regular file with mode 600")
+    except BaseException:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, "r", encoding="utf-8") as stream:
+        content = stream.read()
+    for line in content.splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
             continue
         if line.startswith("export "):
-            line = line[7:]
+            line = line[7:].lstrip()
         key, separator, raw = line.partition("=")
         if not separator:
             raise ValueError("Invalid credential-file assignment")
@@ -222,7 +234,14 @@ def lock(path, shared=False, nonblocking=False):
     """Acquire an advisory flock on path, raising BusyLock on nonblocking contention."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with path.open("a+") as stream:
+    open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, open_flags, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError("Lock file must not be a symlink") from None
+        raise
+    with os.fdopen(fd, "r+") as stream:
         flags = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
         if nonblocking:
             flags |= fcntl.LOCK_NB
@@ -416,7 +435,16 @@ class Publisher:
         time.sleep(delay)
 
     def request(self, url, method="GET", data=None, token=None, headers=None):
-        """One bounded urllib request; HEAD reads no body."""
+        """One bounded urllib request; HEAD reads no body, refuses HEAD redirects and HTTPS downgrades."""
+        class _SafeRedirectHandler(HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, hdrs, newurl):
+                if req.get_method().upper() == "HEAD":
+                    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+                target = urljoin(req.full_url, newurl)
+                if urlsplit(req.full_url).scheme.lower() == "https" and urlsplit(target).scheme.lower() != "https":
+                    raise ValueError("Refusing insecure redirect downgrade")
+                return super().redirect_request(req, fp, code, msg, hdrs, target)
+
         defaults = {"User-Agent": "OnionFlashPublisher", "Accept-Encoding": "identity",
                     **({"Content-Type": "application/json"} if data is not None else {})}
         lower = {k.lower() for k in (headers or ())}
@@ -424,7 +452,8 @@ class Publisher:
         request = Request(url, None if data is None else json.dumps(data).encode(), merged, method=method)
         if token:
             request.add_unredirected_header("Authorization", "Bearer " + token)
-        with urlopen(request, timeout=self.net["timeout_seconds"]) as response:
+        opener = build_opener(_SafeRedirectHandler())
+        with opener.open(request, timeout=self.net["timeout_seconds"]) as response:
             body = b"" if method.upper() == "HEAD" else response.read(self.net["max_response_bytes"] + 1)
         if len(body) > self.net["max_response_bytes"]:
             raise ValueError("Response exceeds the size limit: " + url)
@@ -598,7 +627,7 @@ class Publisher:
                         raise ValueError("Published hash mismatch: " + relative)
                     break
                 except (ValueError, OSError, HTTPException) as exc:
-                    if isinstance(exc, HTTPError) and exc.code != 404 and exc.code < 500:
+                    if isinstance(exc, HTTPError) and exc.code not in (404, 408, 429) and exc.code < 500:
                         raise
                     if attempt + 1 == VERIFY_ATTEMPTS:
                         raise
@@ -845,8 +874,12 @@ class Publisher:
         created_id = None
         try:
             if not found:
-                created_id = self.api(f"/zones/{zone}/workers/routes", "POST",
-                                      {"pattern": pattern, "script": self.cf["worker_name"]}, zone=True)["id"]
+                created = self.api(f"/zones/{zone}/workers/routes", "POST",
+                                   {"pattern": pattern, "script": self.cf["worker_name"]}, zone=True)
+                raw_id = created.get("id") if isinstance(created, dict) else None
+                if not isinstance(raw_id, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}\Z", raw_id):
+                    raise ValueError("Invalid route ID")
+                created_id = raw_id
                 LOG.info("Added scoped route %s", pattern)
             self.verify(self.base_url, receipt["manifest"], archive=receipt.get("archive"))
         except BaseException as failure:
@@ -966,7 +999,7 @@ class Publisher:
             del lines[begins[0]:ends[0] + 1]
         kept = "\n".join(lines).strip("\r\n")
         command = " ".join(shlex.quote(str(x)) for x in [self.path(self.cfg["app_python"]), ROOT / "publish.py", "--config", self.config_path, "run"])
-        if any(c in command for c in ("\n", "\r", "\\", "\x00")):
+        if any(ord(c) < 32 or ord(c) in (0x7F, 0x85, 0x2028, 0x2029) or c == "\\" for c in command):
             raise ValueError("Scheduled command paths must not contain newlines or backslashes")
         escaped_command = command.replace("%", r"\%")
         block = f"{begin}\n*/{interval} * * * * {escaped_command} 2>&1 | logger -t onionflash\n{end}\n"
