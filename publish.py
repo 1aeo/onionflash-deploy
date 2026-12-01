@@ -887,9 +887,11 @@ class Publisher:
                                    {"pattern": pattern, "script": self.cf["worker_name"]}, zone=True)
                 raw_id = created.get("id") if isinstance(created, dict) else None
                 if not isinstance(raw_id, str) or raw_id in {".", ".."} or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}\Z", raw_id):
+                    lookup_err = None
                     try:
                         refreshed = self.api(f"/zones/{zone}/workers/routes", zone=True)
-                    except Exception:
+                    except Exception as exc:
+                        lookup_err = exc
                         refreshed = ()
                     for item in refreshed if isinstance(refreshed, list) else ():
                         if (
@@ -903,7 +905,13 @@ class Publisher:
                         ):
                             created_id = rid
                             break
-                    raise ValueError("Invalid route ID")
+                    if created_id is not None:
+                        raise ValueError("Invalid route ID")
+                    if lookup_err is not None:
+                        raise RuntimeError(
+                            f"Route creation returned an invalid route ID and route lookup failed: {self.clean_error(lookup_err)}"
+                        ) from lookup_err
+                    raise RuntimeError("Route creation returned an invalid route ID and cleanup could not be confirmed")
                 created_id = raw_id
                 LOG.info("Added scoped route %s", pattern)
             self.verify(self.base_url, receipt["manifest"], archive=receipt.get("archive"))

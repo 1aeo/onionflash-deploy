@@ -151,6 +151,17 @@ class AdversarialDeployTests(DeployTestCase):
         self.assertEqual(len(delete_paths), 1)
         self.assertTrue(delete_paths[0].endswith("/workers/routes/reconciled-id"))
 
+        # When route lookup returns no valid matching ID or fails, report unconfirmed cleanup cleanly.
+        for bad_seq in (
+            [[], {"id": "../bad/id"}, []],
+            [[], {"id": "../bad/id"}, RuntimeError("lookup offline")],
+        ):
+            with patch.object(p, "api", side_effect=bad_seq), \
+                    patch.object(p, "origin_url", return_value="https://test.workers.dev/onionflash"), \
+                    patch.object(p, "verify"), \
+                    self.assertRaisesRegex(RuntimeError, "invalid route ID"):
+                p.routes()
+
         p.cfg["app_python"] = str(self.directory / "py\u2028bin/python")
         with patch("publish.subprocess.run", return_value=subprocess.CompletedProcess(["crontab", "-l"], 0, stdout="", stderr="")), \
                 self.assertRaisesRegex(ValueError, "newlines or backslashes"):
