@@ -187,25 +187,39 @@ def clean_error(publisher, error):
     return clean(error) if clean else redact(f"{type(error).__name__}: {error}")
 
 
-def load_env(path):
-    """KEY=value lines with shell-style quoting and no expansion; the existing environment wins."""
-    path = Path(path)
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+def _open_regular_nofollow(path, flags, *, mode=0o600, perm_mask=0, missing_ok=False, error_msg="File must be a regular file"):
     try:
-        fd = os.open(path, flags)
+        fd = os.open(path, flags, mode)
     except FileNotFoundError:
-        return
+        if missing_ok:
+            return None
+        raise
     except OSError as exc:
-        if exc.errno in (errno.ELOOP, errno.ENXIO):
-            raise ValueError("Credential file must be a regular file with mode 600") from None
+        if exc.errno in (errno.ELOOP, errno.ENXIO, errno.EISDIR):
+            raise ValueError(error_msg) from None
         raise
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_mode & 0o077:
-            raise ValueError("Credential file must be a regular file with mode 600")
+        if not stat.S_ISREG(st.st_mode) or (perm_mask and st.st_mode & perm_mask):
+            raise ValueError(error_msg)
     except BaseException:
         os.close(fd)
         raise
+    return fd
+
+
+def load_env(path):
+    """KEY=value lines with shell-style quoting and no expansion; the existing environment wins."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = _open_regular_nofollow(
+        Path(path),
+        flags,
+        perm_mask=0o077,
+        missing_ok=True,
+        error_msg="Credential file must be a regular file with mode 600",
+    )
+    if fd is None:
+        return
     with os.fdopen(fd, "r", encoding="utf-8") as stream:
         content = stream.read()
     for line in content.splitlines():
@@ -235,12 +249,7 @@ def lock(path, shared=False, nonblocking=False):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(path, open_flags, 0o600)
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise ValueError("Lock file must not be a symlink") from None
-        raise
+    fd = _open_regular_nofollow(path, open_flags, mode=0o600, error_msg="Lock file must be a regular non-symlink file")
     with os.fdopen(fd, "r+") as stream:
         flags = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
         if nonblocking:
@@ -877,7 +886,23 @@ class Publisher:
                 created = self.api(f"/zones/{zone}/workers/routes", "POST",
                                    {"pattern": pattern, "script": self.cf["worker_name"]}, zone=True)
                 raw_id = created.get("id") if isinstance(created, dict) else None
-                if not isinstance(raw_id, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}\Z", raw_id):
+                if not isinstance(raw_id, str) or raw_id in {".", ".."} or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}\Z", raw_id):
+                    try:
+                        refreshed = self.api(f"/zones/{zone}/workers/routes", zone=True)
+                    except Exception:
+                        refreshed = ()
+                    for item in refreshed if isinstance(refreshed, list) else ():
+                        if (
+                            isinstance(item, dict)
+                            and isinstance(item.get("pattern"), str)
+                            and (lambda h, s, rest: h.lower() + s + rest)(*item["pattern"].partition("/")) == pattern
+                            and item.get("script") == self.cf["worker_name"]
+                            and isinstance(rid := item.get("id"), str)
+                            and rid not in {".", ".."}
+                            and re.fullmatch(r"[A-Za-z0-9._-]{1,128}\Z", rid)
+                        ):
+                            created_id = rid
+                            break
                     raise ValueError("Invalid route ID")
                 created_id = raw_id
                 LOG.info("Added scoped route %s", pattern)

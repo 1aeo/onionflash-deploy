@@ -75,6 +75,12 @@ class AdversarialDeployTests(DeployTestCase):
             with publish.lock(sym_lock):
                 pass
 
+        dir_lock = real_dir / "dir.lock"
+        dir_lock.mkdir()
+        with self.assertRaisesRegex(ValueError, "regular"):
+            with publish.lock(dir_lock):
+                pass
+
     def test_request_blocks_head_redirects_and_https_downgrades(self):
         """Block HEAD redirects and HTTPS->HTTP downgrades while retrying HTTP 408/429 in verify."""
         def _reply_ok(h):
@@ -124,11 +130,26 @@ class AdversarialDeployTests(DeployTestCase):
         """Reject path-traversal route IDs and Unicode line separators in cron commands."""
         p = self.publisher
         publish.atomic_json(p.state / "publication.json", {"manifest": {"index.html": "a" * 64}})
-        with patch.object(p, "api", side_effect=[[], {"id": "../bad/id"}]), \
+        calls = []
+
+        def _fake_api(path, method="GET", data=None, zone=False):
+            calls.append((path, method))
+            if method == "GET" and len(calls) == 1:
+                return []
+            if method == "POST":
+                return {"id": "../bad/id"}
+            if method == "GET":
+                return [{"pattern": p.route_pattern, "script": p.cf["worker_name"], "id": "reconciled-id"}]
+            return None
+
+        with patch.object(p, "api", side_effect=_fake_api), \
                 patch.object(p, "origin_url", return_value="https://test.workers.dev/onionflash"), \
                 patch.object(p, "verify"), \
                 self.assertRaisesRegex(ValueError, "Invalid route ID"):
             p.routes()
+        delete_paths = [path for path, method in calls if method == "DELETE"]
+        self.assertEqual(len(delete_paths), 1)
+        self.assertTrue(delete_paths[0].endswith("/workers/routes/reconciled-id"))
 
         p.cfg["app_python"] = str(self.directory / "py\u2028bin/python")
         with patch("publish.subprocess.run", return_value=subprocess.CompletedProcess(["crontab", "-l"], 0, stdout="", stderr="")), \
