@@ -64,8 +64,8 @@ async function originRequest(url, method, consume) {
 }
 
 async function readLimited(stream, limit) {
-  const reader = stream?.getReader();
-  if (!reader) return null;
+  if (!stream) return limit === 0 ? new Uint8Array(0) : null;
+  const reader = stream.getReader();
   const chunks = [];
   let total = 0;
   try {
@@ -112,8 +112,16 @@ async function manifestEntries(origin, hash) {
   return parsed.entries;
 }
 
+function etagMatches(header, etag) {
+  if (!header || !etag) return false;
+  const trimmed = header.trim();
+  if (trimmed === "*") return true;
+  return trimmed.split(",").some(tag => tag.trim().replace(/^W\//, "") === etag);
+}
+
 async function archived(request, env, key) {
   const origin = new URL(env.ARCHIVE_ORIGIN);
+  if (!origin.pathname.endsWith("/")) origin.pathname += "/";
   const entries = await manifestEntries(origin, env.ARCHIVE_MANIFEST_SHA);
   if (!Object.hasOwn(entries, key)) return error(404);
   const entry = entries[key];
@@ -122,7 +130,7 @@ async function archived(request, env, key) {
     throw new Error("Invalid archive entry");
   }
   const headers = publicHeaders(key, entry.sha256, entry.size);
-  if (request.headers.get("if-none-match") === headers.get("etag")) {
+  if (etagMatches(request.headers.get("if-none-match"), headers.get("etag"))) {
     headers.delete("Content-Length");
     return new Response(null, { status: 304, headers });
   }
@@ -140,7 +148,7 @@ async function archived(request, env, key) {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    const prefix = env.BASE_PATH || "";
+    const prefix = (env.BASE_PATH || "").replace(/\/+$/, "");
     if (prefix && url.pathname !== prefix && !url.pathname.startsWith(prefix + "/")) return fetch(request);
     if (prefix && url.pathname === prefix) {
       url.pathname += "/";
@@ -149,7 +157,18 @@ export default {
     if (env.ARCHIVE_ORIGIN) {
       const path = archivePath(url.pathname.slice(prefix.length));
       if (path) {
-        if (request.method !== "GET" && request.method !== "HEAD") return new Response("Method not allowed", { status: 405, headers: { Allow: "GET, HEAD" } });
+        if (request.method !== "GET" && request.method !== "HEAD") {
+          return new Response("Method not allowed", {
+            status: 405,
+            headers: {
+              Allow: "GET, HEAD",
+              "Content-Type": "text/plain; charset=utf-8",
+              "X-Content-Type-Options": "nosniff",
+              "Content-Security-Policy": DATA_POLICY,
+              "Cache-Control": "no-store",
+            },
+          });
+        }
         if (path.redirect) {
           url.pathname = prefix + path.redirect;
           return Response.redirect(url.toString(), 308);

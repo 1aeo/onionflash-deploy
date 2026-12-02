@@ -142,7 +142,9 @@ class ArchiveStore:
         return str(generation)
 
     def _initialize(self):
-        destination = hashlib.sha256(str((self.cfg["endpoint_url"], self.cfg["bucket"], self.prefix)).encode()).hexdigest()
+        destination = hashlib.sha256(
+            str((self.cfg["endpoint_url"], self.cfg["bucket"], self.prefix, self.cfg.get("public_origin", ""))).encode()
+        ).hexdigest()
         with self._database() as db:
             self._generation(db)
             db.executescript(
