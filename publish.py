@@ -290,6 +290,11 @@ def s3_client(publisher, cfg, access_key_env, secret_key_env, *, max_attempts=1)
     )
 
 
+def s3_error_code(exc):
+    """Return the string S3 error code from a `botocore` ClientError response."""
+    return str(exc.response.get("Error", {}).get("Code"))
+
+
 def verify_private_object(publisher, endpoint_url, bucket, key, label, delete=None):
     """Ensure an uploaded object rejects unsigned reads with HTTP 403, deleting it on exposure."""
     problem = publisher.unsigned_read_problem(f"{endpoint_url.rstrip('/')}/{bucket}/{quote(key)}")
@@ -301,6 +306,42 @@ def verify_private_object(publisher, endpoint_url, bucket, key, label, delete=No
         except Exception as cleanup:
             raise ValueError(f"{label} {key} {problem}, and deleting it failed: {publisher.clean_error(cleanup)}") from cleanup
     raise ValueError(f"{label} {key} {problem}")
+
+
+def guarded_private_upload(publisher, endpoint_url, bucket, key, label, upload, delete, *, error_prefix):
+    """Run a private S3 upload + unsigned-read check and delete the object on any failure."""
+    from botocore.exceptions import ClientError
+
+    attempted = False
+
+    def cleanup_object():
+        nonlocal attempted
+        attempted = True
+        try:
+            delete()
+        except ClientError as exc:
+            if s3_error_code(exc) not in MISSING_OBJECT_CODES:
+                raise
+
+    try:
+        upload()
+        verify_private_object(publisher, endpoint_url, bucket, key, label, delete=cleanup_object)
+    except BaseException as failure:
+        if not attempted:
+            try:
+                cleanup_object()
+            except Exception as cleanup:
+                raise RuntimeError(
+                    f"{error_prefix} and {key} could not be removed: "
+                    f"{clean_error(publisher, failure)}; {clean_error(publisher, cleanup)}"
+                ) from failure
+        raise
+
+
+def _non_empty_str(value, name):
+    if not isinstance(value, str) or not value.strip() or "\x00" in value:
+        raise ValueError(f"{name} must be a non-empty string")
+    return value
 
 
 @contextmanager
@@ -323,17 +364,14 @@ class Publisher:
         self.config_path = Path(config_path).resolve()
         self.cfg = tomllib.loads(self.config_path.read_text())
         self.directory = self.config_path.parent
-        env_file = self.cfg.get("env_file", "secrets.env")
-        if not isinstance(env_file, str) or not env_file.strip() or "\x00" in env_file:
-            raise ValueError("env_file must be a non-empty string")
+        env_file = _non_empty_str(self.cfg.get("env_file", "secrets.env"), "env_file")
         load_env(self.path(env_file))
         reject_unknown_keys(self.cfg, DEPLOY_KEYS, "deployment")
         for key in ("app_config", "app_python"):
-            if not isinstance(self.cfg.get(key), str) or not self.cfg[key].strip() or "\x00" in self.cfg[key]:
-                raise ValueError(f"{key} must be a non-empty string")
+            _non_empty_str(self.cfg.get(key), key)
         for key in ("state_dir", "app_source"):
-            if key in self.cfg and (not isinstance(self.cfg[key], str) or not self.cfg[key].strip() or "\x00" in self.cfg[key]):
-                raise ValueError(f"{key} must be a non-empty string")
+            if key in self.cfg:
+                _non_empty_str(self.cfg[key], key)
         interval = self.cfg.get("interval_minutes", 5)
         if type(interval) is not int or not 1 <= interval <= 59:
             raise ValueError("interval_minutes must be 1..59")
@@ -959,43 +997,27 @@ class Publisher:
         client = s3_client(self, cfg, SPACES_KEY, SPACES_SECRET, max_attempts=self.net["attempts"])
         try:
             key = prefix + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + secrets.token_hex(4) + ".sqlite3.gz"
-            attempted = uploaded = False
-            def delete():
-                """Remove the newly uploaded backup object if present."""
-                nonlocal attempted
-                attempted = True
-                from botocore.exceptions import ClientError
-                try:
-                    client.delete_object(Bucket=bucket, Key=key)
-                except ClientError as exc:
-                    if str(exc.response.get("Error", {}).get("Code")) not in MISSING_OBJECT_CODES:
-                        raise
-            try:
-                with tempfile.TemporaryDirectory(prefix="backup-", dir=self.state) as temporary:
-                    snapshot, compressed = Path(temporary) / "onionflash.sqlite3", Path(temporary) / "onionflash.sqlite3.gz"
-                    with lock(str(self.database) + ".lock", shared=True):
-                        backup_database(self.database, snapshot)
-                    with snapshot.open("rb") as source, gzip.open(compressed, "wb") as target:
-                        shutil.copyfileobj(source, target)
-                    size = compressed.stat().st_size
-                    md5 = base64.b64encode(file_md5(compressed).digest()).decode()
-                    uploaded = True
+            with tempfile.TemporaryDirectory(prefix="backup-", dir=self.state) as temporary:
+                snapshot, compressed = Path(temporary) / "onionflash.sqlite3", Path(temporary) / "onionflash.sqlite3.gz"
+                with lock(str(self.database) + ".lock", shared=True):
+                    backup_database(self.database, snapshot)
+                with snapshot.open("rb") as source, gzip.open(compressed, "wb") as target:
+                    shutil.copyfileobj(source, target)
+                size = compressed.stat().st_size
+                md5 = base64.b64encode(file_md5(compressed).digest()).decode()
+
+                def _upload():
                     with compressed.open("rb") as body:
                         client.put_object(
                             Bucket=bucket, Key=key, Body=body, ContentLength=size, ContentMD5=md5,
                             ACL="private", ContentType="application/gzip",
                         )
-                verify_private_object(self, cfg["endpoint_url"], bucket, key, "The new backup", delete=delete)
-            except BaseException as failure:
-                if uploaded and not attempted:
-                    try:
-                        delete()
-                    except Exception as cleanup:
-                        raise RuntimeError(
-                            f"Backup upload failed and {key} could not be removed: "
-                            f"{self.clean_error(failure)}; {self.clean_error(cleanup)}"
-                        ) from failure
-                raise
+
+                guarded_private_upload(
+                    self, cfg["endpoint_url"], bucket, key, "The new backup",
+                    _upload, lambda: client.delete_object(Bucket=bucket, Key=key),
+                    error_prefix="Backup upload failed",
+                )
             cutoff = datetime.now(timezone.utc) - timedelta(days=cfg["retention_days"])
             pattern = re.escape(prefix) + r"\d{8}T\d{6}Z(?:(?:-[0-9a-f]{8})?\.sqlite3\.gz|-[0-9a-f]{12}(?:-[0-9a-f]{32})?\.tar\.gz)"
             for page in client.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
@@ -1037,16 +1059,13 @@ class Publisher:
         escaped_command = command.replace("%", r"\%")
         block = f"{begin}\n*/{interval} * * * * {escaped_command} 2>&1 | logger -t onionflash\n{end}\n"
         try:
-            installed = subprocess.run(
+            subprocess.run(
                 ["crontab", "-"], input=(f"{kept}\n{block}" if kept.strip(" \t\r\n") else block),
                 capture_output=True, text=True, timeout=10, check=True,
             )
         except subprocess.CalledProcessError as exc:
             detail = self.clean_error((exc.stderr or exc.stdout or "").strip() or f"exited with status {exc.returncode}")
             raise RuntimeError(f"Cannot install crontab: {detail}") from exc
-        if installed.returncode:
-            detail = self.clean_error((installed.stderr or installed.stdout or "").strip() or f"exited with status {installed.returncode}")
-            raise RuntimeError(f"Cannot install crontab: {detail}")
         LOG.info("Installed a %s-minute cron job", interval)
 
     def application(self, *arguments):
@@ -1072,7 +1091,6 @@ class Publisher:
         except (ValueError, IndexError):
             parsed = None
         result["report"] = parsed
-        return not (isinstance(parsed, dict) and parsed.get("status") == "already-running")
 
     def retain_private_history(self):
         """Archive cold private evidence to Spaces and compact local rows when the retention interval elapses."""
